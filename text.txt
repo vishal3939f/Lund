@@ -1,0 +1,1077 @@
+import os
+import random
+import string
+import json
+import re
+import csv
+import time
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+    ConversationHandler,
+    CallbackQueryHandler
+)
+
+# Constants
+BOT_TOKEN = "8153701259:AAHmJWlEnxL22JXXd3-o87r_tL95tJr1M1Y"
+ADMIN_ID = 7583077225
+
+# Multiple channels support - Add your channels here
+REQUIRED_CHANNELS = [
+    {"username": "@freeloots_owner", "name": "𝗔𝗗𝗜𝗡𝗚 『W』『O』『R』『K』ᴮᵞ ᵛᴵˢᴴᴬᴸ", "link": "https://t.me/freeloots_owner"}
+]
+STORAGE_FILE = "bot_data.json"
+LOG_FILE = "bot_activity.log"
+MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
+MAX_CONTACTS_PER_USER = 10000
+
+# States for conversation
+WAITING_FOR_VERIFICATION, MAIN_MENU, WAITING_FOR_NUMBERS, PROCESSING_FILES, TEMPLATE_MENU, TEXT_TO_VCF, VCF_TO_TEXT = range(7)
+
+# Utility Functions
+def load_data():
+    try:
+        with open(STORAGE_FILE, "r") as f:
+            data = json.load(f)
+            data["verified_users"] = {int(k): v for k, v in data.get("verified_users", {}).items()}
+            data["user_files"] = {int(k): v for k, v in data.get("user_files", {}).items()}
+            data["user_stats"] = {int(k): v for k, v in data.get("user_stats", {}).items()}
+            data["templates"] = data.get("templates", {})
+            return data
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {
+            "verified_users": {},
+            "user_files": {},
+            "user_stats": {},
+            "templates": {}
+        }
+
+def save_data():
+    data_to_save = {
+        "verified_users": {str(k): v for k, v in verified_users.items()},
+        "user_files": {str(k): v for k, v in user_files.items()},
+        "user_stats": {str(k): v for k, v in user_stats.items()},
+        "templates": templates
+    }
+    with open(STORAGE_FILE, "w") as f:
+        json.dump(data_to_save, f)
+
+def log_activity(user_id, action, details=""):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    log_entry = f"{timestamp} | User {user_id} | {action} | {details}\n"
+    with open(LOG_FILE, "a") as f:
+        f.write(log_entry)
+
+def cleanup_files(user_id):
+    if user_id in user_files:
+        for file_path in user_files[user_id]:
+            try:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+            except Exception as e:
+                print(f"Error removing file {file_path}: {e}")
+        del user_files[user_id]
+
+def validate_phone_number(number):
+    cleaned = re.sub(r'[^\d+]', '', number)
+    if len(cleaned) < 5:
+        return None
+    if cleaned.startswith('+'):
+        return cleaned
+    if len(cleaned) == 10:
+        return f"+91{cleaned}"
+    return f"+{cleaned}"
+
+def extract_phone_from_vcf(vcf_content):
+    """Extract phone numbers from VCF content"""
+    phones = []
+    lines = vcf_content.split('\n')
+    for line in lines:
+        if line.startswith('TEL'):
+            # Extract phone number after TEL;TYPE=CELL: or TEL:
+            if ':' in line:
+                phone = line.split(':', 1)[1].strip()
+                # Clean the phone number
+                cleaned_phone = re.sub(r'[^\d+]', '', phone)
+                if cleaned_phone:
+                    phones.append(cleaned_phone)
+    return phones
+
+def create_channel_buttons():
+    """Create buttons for all required channels"""
+    keyboard = []
+    for channel in REQUIRED_CHANNELS:
+        keyboard.append([InlineKeyboardButton(
+            f"📢 {channel['name']}", 
+            url=channel['link']
+        )])
+    keyboard.append([InlineKeyboardButton("✅ I've Joined All Channels", callback_data="verify_join")])
+    return InlineKeyboardMarkup(keyboard)
+
+async def check_channel_membership(user_id, context: ContextTypes.DEFAULT_TYPE):
+    """Check if user has joined all required channels"""
+    not_joined = []
+    
+    for channel in REQUIRED_CHANNELS:
+        try:
+            chat_member = await context.bot.get_chat_member(channel['username'], user_id)
+            if chat_member.status not in ['member', 'administrator', 'creator']:
+                not_joined.append(channel['name'])
+        except Exception as e:
+            print(f"Error checking channel {channel['username']}: {e}")
+            not_joined.append(channel['name'])
+    
+    return not_joined
+
+# Initialize data
+data = load_data()
+verified_users = data["verified_users"]
+user_files = data["user_files"]
+user_stats = data.get("user_stats", {})
+templates = data.get("templates", {})
+
+# Command Handlers
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    print(f"Start command received from user {user_id}")
+
+    if user_id == ADMIN_ID:
+        await update.message.reply_text(
+            "👑 *Admin Panel* 👑\n\n"
+            "📊 *Statistics Commands:*\n"
+            "/stats - Show overall statistics\n"
+            "/user_stats <user_id> - Show specific user stats\n"
+            "/broadcast - Send message to all users\n\n"
+            "🛠️ *You can also use all regular user commands*",
+            parse_mode='Markdown'
+        )
+        return MAIN_MENU
+
+    # Check if user is already verified
+    if user_id in verified_users:
+        await show_main_menu(update, context)
+        return MAIN_MENU
+
+    # Ask user to join all channels
+    channel_list = "\n".join([f"• {channel['name']}" for channel in REQUIRED_CHANNELS])
+    
+    await update.message.reply_text(
+        "🎯 *Welcome to VCF Master Bot!* 🎯\n\n"
+        "🔒 *Verification Required*\n"
+        "To unlock all features, please join our official channels:\n\n"
+        f"{channel_list}\n\n"
+        "*Click the buttons below to join each channel, then click VERIFY:* 🚀",
+        parse_mode='Markdown',
+        reply_markup=create_channel_buttons()
+    )
+    return WAITING_FOR_VERIFICATION
+
+async def verify_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    user_id = query.from_user.id
+    print(f"Verification attempt from user {user_id}")
+    
+    # Check if user is admin (admin doesn't need to join)
+    if user_id == ADMIN_ID:
+        verified_users[user_id] = True
+        save_data()
+        await query.edit_message_text("🎉 *Admin access granted!* Welcome back! 👑", parse_mode='Markdown')
+        await show_main_menu_from_query(query, context)
+        return MAIN_MENU
+    
+    # Check if user has joined all channels
+    not_joined_channels = await check_channel_membership(user_id, context)
+    
+    if not not_joined_channels:
+        # User has joined all channels
+        verified_users[user_id] = True
+        save_data()
+        await query.edit_message_text(
+            "🎉 *Verification Successful!* 🎉\n\n"
+            "✅ *Access Granted!*\n"
+            "You now have full access to all bot features! 🚀",
+            parse_mode='Markdown'
+        )
+        await show_main_menu_from_query(query, context)
+        return MAIN_MENU
+    else:
+        # User hasn't joined some channels
+        not_joined_list = "\n".join([f"• {channel}" for channel in not_joined_channels])
+        await query.edit_message_text(
+            "❌ *Verification Failed* ❌\n\n"
+            "You haven't joined the following channels:\n\n"
+            f"{not_joined_list}\n\n"
+            "*Please join all channels and try again:* 🔄",
+            parse_mode='Markdown',
+            reply_markup=create_channel_buttons()
+        )
+        return WAITING_FOR_VERIFICATION
+
+async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    menu_text = (
+        "🤖 *VCF Master Bot - Main Menu* 🤖\n\n"
+        "📁 *File Processing:*\n"
+        "├ /convert - Smart contact converter 🎯\n"
+        "├ /txtvcf - Text to VCF converter 📄→👤\n"
+        "├ /vcftxt - VCF to Text extractor 👤→📄\n"
+        "└ /manual - Manual number input ✍️\n\n"
+        
+        "⚡ *Quick Actions:*\n"
+        "├ /process - Process collected files 🚀\n"
+        "├ /templates - Manage templates 📋\n"
+        "├ /my_stats - Your statistics 📊\n"
+        "├ /help - Get help ❓\n"
+        "└ /stop - End session ⏹️\n\n"
+        
+        "📋 *Supported Formats:* .txt, .csv, .vcf\n"
+        "💾 *Max Size:* 5MB | *Max Contacts:* 10,000\n"
+        "⚡ *Fast & Efficient Processing*"
+    )
+    
+    if update.message:
+        await update.message.reply_text(menu_text, parse_mode='Markdown')
+    else:
+        await update.callback_query.message.reply_text(menu_text, parse_mode='Markdown')
+
+async def show_main_menu_from_query(query, context: ContextTypes.DEFAULT_TYPE):
+    menu_text = (
+        "🤖 *VCF Master Bot - Main Menu* 🤖\n\n"
+        "📁 *File Processing:*\n"
+        "├ /convert - Smart contact converter 🎯\n"
+        "├ /txtvcf - Text to VCF converter 📄→👤\n"
+        "├ /vcftxt - VCF to Text extractor 👤→📄\n"
+        "└ /manual - Manual number input ✍️\n\n"
+        
+        "⚡ *Quick Actions:*\n"
+        "├ /process - Process collected files 🚀\n"
+        "├ /templates - Manage templates 📋\n"
+        "├ /my_stats - Your statistics 📊\n"
+        "├ /help - Get help ❓\n"
+        "└ /stop - End session ⏹️\n\n"
+        
+        "📋 *Supported Formats:* .txt, .csv, .vcf\n"
+        "💾 *Max Size:* 5MB | *Max Contacts:* 10,000\n"
+        "⚡ *Fast & Efficient Processing*"
+    )
+    await query.message.reply_text(menu_text, parse_mode='Markdown')
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ *Admin only command*", parse_mode='Markdown')
+        return
+
+    verified_users_count = len(verified_users)
+    total_contacts = sum(stats.get("processed_contacts", 0) for stats in user_stats.values())
+    total_files = sum(stats.get("total_files", 0) for stats in user_stats.values())
+
+    await update.message.reply_text(
+        f"📊 *Bot Statistics* 📊\n\n"
+        f"👥 *Users:* {verified_users_count}\n"
+        f"📞 *Total Contacts Processed:* {total_contacts}\n"
+        f"📁 *Total Files Uploaded:* {total_files}\n"
+        f"📋 *Active Templates:* {sum(len(user_temps) for user_temps in templates.values())}\n"
+        f"📢 *Required Channels:* {len(REQUIRED_CHANNELS)}\n\n"
+        f"⚡ *Bot Status:* Online & Ready 🟢",
+        parse_mode='Markdown'
+    )
+
+# Enhanced Convert Command
+async def handle_convert(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in verified_users and user_id != ADMIN_ID:
+        await update.message.reply_text("❌ *Please verify first with /start*", parse_mode='Markdown')
+        return
+
+    args = context.args
+    if args and len(args) >= 2:
+        vcf_filename = args[0]
+        contact_name = args[1]
+        split_size = int(args[2]) if len(args) > 2 else 50
+        start_num = int(args[3]) if len(args) > 3 else 1
+    else:
+        vcf_filename = "Contacts"
+        contact_name = "Contact"
+        split_size = 50
+        start_num = 1
+
+    context.user_data['vcf_filename'] = vcf_filename
+    context.user_data['contact_name'] = contact_name
+    context.user_data['split_size'] = split_size
+    context.user_data['start_num'] = start_num
+    user_files[user_id] = []
+
+    await update.message.reply_text(
+        f"⚙️ *Smart Converter - Settings Applied* ⚙️\n\n"
+        f"📁 *Output File:* `{vcf_filename}.vcf`\n"
+        f"👤 *Contact Names:* `{contact_name}-{start_num}, {contact_name}-{start_num+1},...`\n"
+        f"📦 *Split Size:* `{split_size}` contacts per file\n"
+        f"🔢 *Starting Number:* `{start_num}`\n\n"
+        "📤 *Now send your .txt or .csv files with phone numbers* 📤\n"
+        "💡 *Tip:* You can send multiple files!",
+        parse_mode='Markdown'
+    )
+    return PROCESSING_FILES
+
+# New Text to VCF Command
+async def txt_to_vcf(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in verified_users and user_id != ADMIN_ID:
+        await update.message.reply_text("❌ *Please verify first with /start*", parse_mode='Markdown')
+        return
+
+    args = context.args
+    if args and len(args) >= 2:
+        vcf_filename = args[0]
+        contact_name = args[1]
+        split_size = int(args[2]) if len(args) > 2 else 50
+        start_num = int(args[3]) if len(args) > 3 else 1
+    else:
+        vcf_filename = "Contacts"
+        contact_name = "Contact"
+        split_size = 50
+        start_num = 1
+
+    context.user_data['vcf_filename'] = vcf_filename
+    context.user_data['contact_name'] = contact_name
+    context.user_data['split_size'] = split_size
+    context.user_data['start_num'] = start_num
+    user_files[user_id] = []
+
+    await update.message.reply_text(
+        f"🔄 *Text to VCF Converter* 🔄\n\n"
+        f"📁 *Output File:* `{vcf_filename}.vcf`\n"
+        f"👤 *Contact Names:* `{contact_name}-{start_num}, {contact_name}-{start_num+1},...`\n"
+        f"📦 *Split Size:* `{split_size}` contacts per file\n"
+        f"🔢 *Starting Number:* `{start_num}`\n\n"
+        "📤 *Send your .txt files with phone numbers (one per line)* 📤\n"
+        "⚡ *Quick conversion with automatic formatting*",
+        parse_mode='Markdown'
+    )
+    return TEXT_TO_VCF
+
+# New VCF to Text Command
+async def vcf_to_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in verified_users and user_id != ADMIN_ID:
+        await update.message.reply_text("❌ *Please verify first with /start*", parse_mode='Markdown')
+        return
+
+    context.user_data['extracted_numbers'] = []
+    user_files[user_id] = []
+
+    await update.message.reply_text(
+        "🔄 *VCF to Text Converter* 🔄\n\n"
+        "📤 *Send your .vcf files to extract phone numbers* 📤\n\n"
+        "💡 *What this does:*\n"
+        "• Extracts all phone numbers from VCF files\n"
+        "• Removes duplicates automatically\n"
+        "• Saves as clean text file (one number per line)\n"
+        "• Supports multiple VCF files\n\n"
+        "🚀 *Send your first VCF file now!*",
+        parse_mode='Markdown'
+    )
+    return VCF_TO_TEXT
+
+# Handle VCF files for extraction
+async def handle_vcf_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in verified_users and user_id != ADMIN_ID:
+        await update.message.reply_text("❌ *Please verify first with /start*", parse_mode='Markdown')
+        return VCF_TO_TEXT
+
+    if update.message.document.file_size > MAX_FILE_SIZE:
+        await update.message.reply_text(f"❌ *File too large* - Max size is {MAX_FILE_SIZE//1024}KB", parse_mode='Markdown')
+        return VCF_TO_TEXT
+
+    file_ext = os.path.splitext(update.message.document.file_name)[1].lower()
+    if file_ext != '.vcf':
+        await update.message.reply_text("❌ *Please send .vcf files only*", parse_mode='Markdown')
+        return VCF_TO_TEXT
+
+    file = await update.message.document.get_file()
+    file_path = f"{user_id}_vcf_{int(time.time())}{file_ext}"
+    await file.download_to_drive(file_path)
+
+    try:
+        with open(file_path, "r", encoding='utf-8', errors='ignore') as f:
+            vcf_content = f.read()
+
+        extracted_numbers = extract_phone_from_vcf(vcf_content)
+        
+        if 'extracted_numbers' not in context.user_data:
+            context.user_data['extracted_numbers'] = []
+        
+        # Add new numbers and remove duplicates
+        existing_numbers = set(context.user_data['extracted_numbers'])
+        new_numbers = [num for num in extracted_numbers if num not in existing_numbers]
+        context.user_data['extracted_numbers'].extend(new_numbers)
+        
+        # Update stats
+        stats = user_stats.get(user_id, {"vcf_files_processed": 0, "numbers_extracted": 0})
+        stats["vcf_files_processed"] = stats.get("vcf_files_processed", 0) + 1
+        stats["numbers_extracted"] = len(context.user_data['extracted_numbers'])
+        user_stats[user_id] = stats
+        save_data()
+
+        await update.message.reply_text(
+            f"✅ *VCF File Processed Successfully!* ✅\n\n"
+            f"📊 *This File:* {len(extracted_numbers)} numbers found\n"
+            f"📈 *Total Collected:* {len(context.user_data['extracted_numbers'])} unique numbers\n"
+            f"📁 *File:* {update.message.document.file_name}\n\n"
+            "📤 *Send more VCF files or /process_vcf to generate text file*",
+            parse_mode='Markdown'
+        )
+        
+        os.remove(file_path)
+        log_activity(user_id, "VCF_UPLOAD", f"Extracted {len(extracted_numbers)} numbers")
+
+    except Exception as e:
+        await update.message.reply_text(f"❌ *Error processing VCF file:* {str(e)}", parse_mode='Markdown')
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
+    return VCF_TO_TEXT
+
+# Process extracted numbers to text file
+async def process_vcf_to_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if 'extracted_numbers' not in context.user_data or not context.user_data['extracted_numbers']:
+        await update.message.reply_text("❌ *No numbers extracted yet. Send VCF files first.*", parse_mode='Markdown')
+        return VCF_TO_TEXT
+
+    numbers = context.user_data['extracted_numbers']
+    unique_numbers = list(set(numbers))  # Ensure uniqueness
+    
+    if not unique_numbers:
+        await update.message.reply_text("❌ *No valid numbers found in the VCF files*", parse_mode='Markdown')
+        return VCF_TO_TEXT
+
+    # Create text file
+    text_filename = f"extracted_numbers_{int(time.time())}.txt"
+    with open(text_filename, "w") as f:
+        for number in unique_numbers:
+            f.write(f"{number}\n")
+
+    await update.message.reply_text(
+        f"✅ *Extraction Complete!* ✅\n\n"
+        f"📊 *Total Unique Numbers:* {len(unique_numbers)}\n"
+        f"📁 *File Format:* One number per line\n"
+        f"💾 *Ready to download:*",
+        parse_mode='Markdown'
+    )
+    
+    await update.message.reply_document(
+        document=open(text_filename, "rb"),
+        filename="extracted_numbers.txt"
+    )
+    
+    # Cleanup
+    os.remove(text_filename)
+    context.user_data['extracted_numbers'] = []
+    
+    log_activity(update.effective_user.id, "VCF_TO_TEXT", f"Extracted {len(unique_numbers)} numbers")
+    return MAIN_MENU
+
+async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in verified_users and user_id != ADMIN_ID:
+        await update.message.reply_text("❌ *Please verify first with /start*", parse_mode='Markdown')
+        return PROCESSING_FILES
+
+    if update.message.document.file_size > MAX_FILE_SIZE:
+        await update.message.reply_text(f"❌ *File too large* - Max size is {MAX_FILE_SIZE//1024}KB", parse_mode='Markdown')
+        return PROCESSING_FILES
+
+    total_contacts = sum(len(numbers) for numbers in user_files.get(user_id, []))
+    if total_contacts >= MAX_CONTACTS_PER_USER:
+        await update.message.reply_text(f"❌ *Limit reached* - Maximum of {MAX_CONTACTS_PER_USER} contacts", parse_mode='Markdown')
+        return PROCESSING_FILES
+
+    file_ext = os.path.splitext(update.message.document.file_name)[1].lower()
+    if file_ext not in ('.txt', '.csv'):
+        await update.message.reply_text("❌ *Unsupported file type* - Please send .txt or .csv", parse_mode='Markdown')
+        return PROCESSING_FILES
+
+    if user_id not in user_files:
+        user_files[user_id] = []
+
+    file = await update.message.document.get_file()
+    file_path = f"{user_id}_contacts_{int(time.time())}{file_ext}"
+    await file.download_to_drive(file_path)
+
+    try:
+        contacts = []
+        if file_ext == '.txt':
+            with open(file_path, "r") as f:
+                contacts = [line.strip() for line in f.readlines() if line.strip()]
+        else:  # CSV
+            with open(file_path, "r") as f:
+                reader = csv.reader(f)
+                contacts = [row[0].strip() for row in reader if row and row[0].strip()]
+
+        valid_contacts = []
+        invalid_count = 0
+        for num in contacts:
+            formatted = validate_phone_number(num)
+            if formatted:
+                valid_contacts.append(formatted)
+            else:
+                invalid_count += 1
+
+        unique_contacts = []
+        seen = set()
+        for num in valid_contacts:
+            if num not in seen:
+                seen.add(num)
+                unique_contacts.append(num)
+
+        processed_path = f"{user_id}_processed_{int(time.time())}.txt"
+        with open(processed_path, "w") as f:
+            f.write("\n".join(unique_contacts))
+
+        user_files[user_id].append(processed_path)
+        os.remove(file_path)
+
+        stats = user_stats.get(user_id, {"total_files": 0, "total_contacts": 0, "invalid_numbers": 0})
+        stats["total_files"] = stats.get("total_files", 0) + 1
+        stats["total_contacts"] = stats.get("total_contacts", 0) + len(unique_contacts)
+        stats["invalid_numbers"] = stats.get("invalid_numbers", 0) + invalid_count
+        user_stats[user_id] = stats
+        save_data()
+
+        message = (
+            f"✅ *File Processed Successfully!* ✅\n\n"
+            f"📊 *Valid Contacts:* {len(unique_contacts)}\n"
+            f"🚫 *Duplicates Removed:* {len(valid_contacts) - len(unique_contacts)}\n"
+            f"❌ *Invalid Numbers:* {invalid_count}\n"
+            f"📁 *Total Files Collected:* {len(user_files[user_id])}\n\n"
+            "📤 *Send more files or /process to generate VCFs* 🚀"
+        )
+        await update.message.reply_text(message, parse_mode='Markdown')
+        log_activity(user_id, "FILE_UPLOAD", f"Processed {len(unique_contacts)} contacts")
+
+    except Exception as e:
+        await update.message.reply_text(f"❌ *Error processing file:* {str(e)}", parse_mode='Markdown')
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
+    return PROCESSING_FILES
+
+async def process_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in user_files or not user_files[user_id]:
+        await update.message.reply_text("❌ *No files to process* - Send files first", parse_mode='Markdown')
+        return PROCESSING_FILES
+
+    settings = {
+        'vcf_filename': context.user_data.get('vcf_filename', 'Contacts'),
+        'contact_name': context.user_data.get('contact_name', 'Contact'),
+        'split_size': context.user_data.get('split_size', 50),
+        'start_num': context.user_data.get('start_num', 1)
+    }
+
+    all_contacts = []
+    for file_path in user_files[user_id]:
+        try:
+            with open(file_path, "r") as f:
+                contacts = [line.strip() for line in f.readlines() if line.strip()]
+                all_contacts.extend(contacts)
+        except Exception as e:
+            print(f"Error reading file {file_path}: {e}")
+
+    if not all_contacts:
+        await update.message.reply_text("❌ *No valid contacts found* in the files", parse_mode='Markdown')
+        cleanup_files(user_id)
+        return MAIN_MENU
+
+    total_files = (len(all_contacts) + settings['split_size'] - 1) // settings['split_size']
+    
+    progress_msg = await update.message.reply_text(
+        f"🚀 *Processing Started!* 🚀\n\n"
+        f"📞 *Total Contacts:* {len(all_contacts)}\n"
+        f"📁 *Expected Files:* {total_files}\n"
+        f"⏳ *Please wait while we generate your VCF files...*",
+        parse_mode='Markdown'
+    )
+
+    processed_count = 0
+    for i in range(total_files):
+        start_idx = i * settings['split_size']
+        end_idx = start_idx + settings['split_size']
+        batch = all_contacts[start_idx:end_idx]
+
+        vcf_content = ""
+        for j, number in enumerate(batch, 1):
+            contact_num = settings['start_num'] + start_idx + j - 1
+            vcf_content += (
+                f"BEGIN:VCARD\nVERSION:3.0\n"
+                f"FN:{settings['contact_name']}-{contact_num}\n"
+                f"TEL;TYPE=CELL:{number}\n"
+                f"END:VCARD\n"
+            )
+
+        vcf_path = f"{user_id}_{settings['vcf_filename']}-{i+1}.vcf"
+        with open(vcf_path, "w") as f:
+            f.write(vcf_content)
+
+        await update.message.reply_document(
+            document=open(vcf_path, "rb"),
+            filename=f"{settings['vcf_filename']}-{i+1}.vcf"
+        )
+        os.remove(vcf_path)
+        processed_count += len(batch)
+
+        # Update progress every 5 files
+        if (i + 1) % 5 == 0 or (i + 1) == total_files:
+            await progress_msg.edit_text(
+                f"📊 *Processing Progress* 📊\n\n"
+                f"✅ *Files Generated:* {i+1}/{total_files}\n"
+                f"📞 *Contacts Processed:* {processed_count}/{len(all_contacts)}\n"
+                f"⏱️ *Remaining:* {total_files - (i+1)} files\n\n"
+                f"⚡ *Almost there...*",
+                parse_mode='Markdown'
+            )
+
+    stats = user_stats.get(user_id, {"processed_files": 0, "processed_contacts": 0})
+    stats["processed_files"] = stats.get("processed_files", 0) + total_files
+    stats["processed_contacts"] = stats.get("processed_contacts", 0) + len(all_contacts)
+    user_stats[user_id] = stats
+    save_data()
+
+    cleanup_files(user_id)
+    await update.message.reply_text(
+        f"🎉 *Processing Complete!* 🎉\n\n"
+        f"✅ *Successfully processed:* {len(all_contacts)} contacts\n"
+        f"📁 *Generated:* {total_files} VCF files\n"
+        f"📊 *Use /my_stats to see your processing history*\n\n"
+        f"🚀 *Ready for your next batch!*",
+        parse_mode='Markdown'
+    )
+    log_activity(user_id, "PROCESSED_FILES", f"{len(all_contacts)} contacts in {total_files} files")
+    return MAIN_MENU
+
+# Enhanced Manual Input
+async def manual_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in verified_users and user_id != ADMIN_ID:
+        await update.message.reply_text("❌ *Please verify first with /start*", parse_mode='Markdown')
+        return
+
+    args = context.args
+    if args and len(args) >= 2:
+        vcf_filename = args[0]
+        contact_name = args[1]
+        split_size = int(args[2]) if len(args) > 2 else 50
+        start_num = int(args[3]) if len(args) > 3 else 1
+    else:
+        vcf_filename = "Contacts"
+        contact_name = "Contact"
+        split_size = 50
+        start_num = 1
+
+    context.user_data['vcf_filename'] = vcf_filename
+    context.user_data['contact_name'] = contact_name
+    context.user_data['split_size'] = split_size
+    context.user_data['start_num'] = start_num
+    context.user_data['manual_numbers'] = []
+
+    await update.message.reply_text(
+        f"✍️ *Manual Input Mode* ✍️\n\n"
+        f"📁 *Output File:* `{vcf_filename}.vcf`\n"
+        f"👤 *Contact Names:* `{contact_name}-{start_num}, {contact_name}-{start_num+1},...`\n"
+        f"📦 *Split Size:* `{split_size}` contacts per file\n"
+        f"🔢 *Starting Number:* `{start_num}`\n\n"
+        "📝 *Enter phone numbers (one per line)*\n"
+        "💡 *Examples:*\n"
+        "```\n+1234567890\n9876543210\n+441234567890\n```\n"
+        "✅ *Send /done when finished*",
+        parse_mode='Markdown'
+    )
+    return WAITING_FOR_NUMBERS
+
+async def handle_manual_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    numbers = update.message.text.split('\n')
+    valid_numbers = []
+    invalid_numbers = []
+    
+    for num in numbers:
+        cleaned_num = num.strip()
+        if cleaned_num:
+            formatted = validate_phone_number(cleaned_num)
+            if formatted:
+                valid_numbers.append(formatted)
+            else:
+                invalid_numbers.append(cleaned_num)
+    
+    context.user_data['manual_numbers'].extend(valid_numbers)
+
+    message = (
+        f"📝 *Numbers Added* 📝\n\n"
+        f"✅ *Valid Numbers:* {len(valid_numbers)}\n"
+        f"❌ *Invalid Numbers:* {len(invalid_numbers)}\n"
+        f"📊 *Total Collected:* {len(context.user_data['manual_numbers'])}\n\n"
+    )
+    
+    if invalid_numbers:
+        message += f"⚠️ *Invalid numbers ignored:* {', '.join(invalid_numbers[:5])}{'...' if len(invalid_numbers) > 5 else ''}\n\n"
+    
+    message += "📤 *Send more numbers or /done to generate VCFs*"
+    
+    await update.message.reply_text(message, parse_mode='Markdown')
+    return WAITING_FOR_NUMBERS
+
+async def process_manual_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if 'manual_numbers' not in context.user_data or not context.user_data['manual_numbers']:
+        await update.message.reply_text("❌ *No numbers to process*", parse_mode='Markdown')
+        return MAIN_MENU
+
+    settings = {
+        'vcf_filename': context.user_data.get('vcf_filename', 'Contacts'),
+        'contact_name': context.user_data.get('contact_name', 'Contact'),
+        'split_size': context.user_data.get('split_size', 50),
+        'start_num': context.user_data.get('start_num', 1)
+    }
+    all_contacts = context.user_data['manual_numbers']
+
+    total_files = (len(all_contacts) + settings['split_size'] - 1) // settings['split_size']
+    
+    await update.message.reply_text(
+        f"🚀 *Generating VCF Files* 🚀\n\n"
+        f"📞 *Total Numbers:* {len(all_contacts)}\n"
+        f"📁 *Expected Files:* {total_files}\n"
+        f"⏳ *Please wait...*",
+        parse_mode='Markdown'
+    )
+
+    for i in range(total_files):
+        start_idx = i * settings['split_size']
+        end_idx = start_idx + settings['split_size']
+        batch = all_contacts[start_idx:end_idx]
+
+        vcf_content = ""
+        for j, number in enumerate(batch, 1):
+            contact_num = settings['start_num'] + start_idx + j - 1
+            vcf_content += (
+                f"BEGIN:VCARD\nVERSION:3.0\n"
+                f"FN:{settings['contact_name']}-{contact_num}\n"
+                f"TEL;TYPE=CELL:{number}\n"
+                f"END:VCARD\n"
+            )
+
+        vcf_path = f"{update.effective_user.id}_{settings['vcf_filename']}-{i+1}.vcf"
+        with open(vcf_path, "w") as f:
+            f.write(vcf_content)
+
+        await update.message.reply_document(
+            document=open(vcf_path, "rb"),
+            filename=f"{settings['vcf_filename']}-{i+1}.vcf"
+        )
+        os.remove(vcf_path)
+
+    await update.message.reply_text(
+        f"🎉 *Manual Processing Complete!* 🎉\n\n"
+        f"✅ *Generated:* {total_files} VCF files\n"
+        f"📞 *From:* {len(all_contacts)} numbers\n\n"
+        f"🚀 *Ready for more!*",
+        parse_mode='Markdown'
+    )
+    return MAIN_MENU
+
+async def my_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    stats = user_stats.get(user_id, {})
+
+    message = (
+        "📊 *Your Statistics* 📊\n\n"
+        f"📁 *Files Uploaded:* {stats.get('total_files', 0)}\n"
+        f"📞 *Contacts Processed:* {stats.get('processed_contacts', 0)}\n"
+        f"❌ *Invalid Numbers Found:* {stats.get('invalid_numbers', 0)}\n"
+        f"🔤 *VCF Files Processed:* {stats.get('vcf_files_processed', 0)}\n"
+        f"📄 *Numbers Extracted:* {stats.get('numbers_extracted', 0)}\n"
+        f"⏰ *Last Activity:* {stats.get('last_activity', 'Never')}\n\n"
+        "🚀 *Keep converting! Use /convert or /manual for more*"
+    )
+    await update.message.reply_text(message, parse_mode='Markdown')
+
+# Enhanced Template Menu
+async def template_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user_templates = templates.get(str(user_id), {})
+
+    if not user_templates:
+        await update.message.reply_text(
+            "📋 *Template Manager* 📋\n\n"
+            "❌ *No templates saved yet*\n\n"
+            "💡 *To save a template:*\n"
+            "1. Set up your conversion settings with /convert or /manual\n"
+            "2. Use `/save_template <name>` to save\n\n"
+            "🚀 *Templates make your work faster!*",
+            parse_mode='Markdown'
+        )
+        return MAIN_MENU
+
+    template_list = "\n".join([f"• 🎯 `{name}`" for name in user_templates.keys()])
+    await update.message.reply_text(
+        f"📋 *Your Templates* 📋\n\n{template_list}\n\n"
+        "🔧 *Commands:*\n"
+        "• `/load_template <name>` - Use a template\n"
+        "• `/delete_template <name>` - Remove template\n"
+        "• `/back` - Return to main menu\n\n"
+        "⚡ *Work smarter, not harder!*",
+        parse_mode='Markdown'
+    )
+    return TEMPLATE_MENU
+
+async def save_template(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    try:
+        template_name = context.args[0]
+    except IndexError:
+        await update.message.reply_text("❌ *Usage:* `/save_template <name>`", parse_mode='Markdown')
+        return
+
+    if str(user_id) not in templates:
+        templates[str(user_id)] = {}
+
+    templates[str(user_id)][template_name] = {
+        'vcf_filename': context.user_data.get('vcf_filename', 'Contacts'),
+        'contact_name': context.user_data.get('contact_name', 'Contact'),
+        'split_size': context.user_data.get('split_size', 50),
+        'start_num': context.user_data.get('start_num', 1)
+    }
+    save_data()
+
+    await update.message.reply_text(
+        f"✅ *Template Saved!* ✅\n\n"
+        f"🎯 *Name:* `{template_name}`\n"
+        f"📁 *Filename:* `{templates[str(user_id)][template_name]['vcf_filename']}`\n"
+        f"👤 *Contact Name:* `{templates[str(user_id)][template_name]['contact_name']}`\n\n"
+        f"⚡ *Use with /load_template {template_name}*",
+        parse_mode='Markdown'
+    )
+    return MAIN_MENU
+
+async def load_template(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    try:
+        template_name = context.args[0]
+    except IndexError:
+        await update.message.reply_text("❌ *Usage:* `/load_template <name>`", parse_mode='Markdown')
+        return TEMPLATE_MENU
+
+    user_templates = templates.get(str(user_id), {})
+    if template_name not in user_templates:
+        await update.message.reply_text(f"❌ *Template* `{template_name}` *not found*", parse_mode='Markdown')
+        return TEMPLATE_MENU
+
+    template = user_templates[template_name]
+    context.user_data.update(template)
+    await update.message.reply_text(
+        f"✅ *Template Loaded!* ✅\n\n"
+        f"🎯 *Name:* `{template_name}`\n"
+        f"📁 *VCF Filename:* `{template['vcf_filename']}`\n"
+        f"👤 *Contact Name:* `{template['contact_name']}`\n"
+        f"📦 *Split Size:* `{template['split_size']}`\n"
+        f"🔢 *Start Number:* `{template['start_num']}`\n\n"
+        f"🚀 *Ready to use with /convert or /manual*",
+        parse_mode='Markdown'
+    )
+    return MAIN_MENU
+
+async def delete_template(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    try:
+        template_name = context.args[0]
+    except IndexError:
+        await update.message.reply_text("❌ *Usage:* `/delete_template <name>`", parse_mode='Markdown')
+        return TEMPLATE_MENU
+
+    if str(user_id) in templates and template_name in templates[str(user_id)]:
+        del templates[str(user_id)][template_name]
+        save_data()
+        await update.message.reply_text(f"✅ *Template* `{template_name}` *deleted*", parse_mode='Markdown')
+    else:
+        await update.message.reply_text(f"❌ *Template* `{template_name}` *not found*", parse_mode='Markdown')
+
+    return TEMPLATE_MENU
+
+async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ *Admin only command*", parse_mode='Markdown')
+        return
+
+    message = " ".join(context.args)
+    if not message:
+        await update.message.reply_text("❌ *Usage:* `/broadcast <message>`", parse_mode='Markdown')
+        return
+
+    success = 0
+    failed = 0
+    
+    progress_msg = await update.message.reply_text(
+        f"📢 *Starting Broadcast* 📢\n\n"
+        f"👥 *Target Users:* {len(verified_users)}\n"
+        f"⏳ *Sending messages...*",
+        parse_mode='Markdown'
+    )
+
+    for user_id in verified_users.keys():
+        try:
+            await context.bot.send_message(
+                user_id, 
+                f"📢 *Admin Broadcast* 📢\n\n{message}\n\n_This is an automated message_",
+                parse_mode='Markdown'
+            )
+            success += 1
+            
+            # Update progress every 10 messages
+            if success % 10 == 0:
+                await progress_msg.edit_text(
+                    f"📢 *Broadcast Progress* 📢\n\n"
+                    f"✅ *Sent:* {success}\n"
+                    f"❌ *Failed:* {failed}\n"
+                    f"📊 *Progress:* {success + failed}/{len(verified_users)}\n\n"
+                    f"⏳ *Continuing...*",
+                    parse_mode='Markdown'
+                )
+                
+        except Exception as e:
+            failed += 1
+
+    await progress_msg.edit_text(
+        f"🎉 *Broadcast Complete!* 🎉\n\n"
+        f"✅ *Success:* {success} users\n"
+        f"❌ *Failed:* {failed} users\n"
+        f"📊 *Total:* {len(verified_users)} users\n\n"
+        f"⚡ *Message delivered successfully!*",
+        parse_mode='Markdown'
+    )
+    log_activity(ADMIN_ID, "BROADCAST", f"Sent to {success} users")
+
+async def user_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ *Admin only command*", parse_mode='Markdown')
+        return
+
+    try:
+        target_user_id = int(context.args[0])
+    except (IndexError, ValueError):
+        await update.message.reply_text("❌ *Usage:* `/user_stats <user_id>`", parse_mode='Markdown')
+        return
+
+    stats = user_stats.get(target_user_id, {})
+    await update.message.reply_text(
+        f"📊 *User Statistics* 📊\n\n"
+        f"🆔 *User ID:* `{target_user_id}`\n"
+        f"📁 *Files Uploaded:* {stats.get('total_files', 0)}\n"
+        f"📞 *Contacts Processed:* {stats.get('processed_contacts', 0)}\n"
+        f"❌ *Invalid Numbers:* {stats.get('invalid_numbers', 0)}\n"
+        f"🔤 *VCF Files Processed:* {stats.get('vcf_files_processed', 0)}\n"
+        f"📄 *Numbers Extracted:* {stats.get('numbers_extracted', 0)}\n"
+        f"⏰ *Last Activity:* {stats.get('last_activity', 'Never')}",
+        parse_mode='Markdown'
+    )
+
+async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id in user_files:
+        cleanup_files(user_id)
+    await update.message.reply_text(
+        "🛑 *Session Ended* 🛑\n\n"
+        "🤖 *VCF Master Bot is now inactive*\n"
+        "💡 *Use /start to begin a new session*\n\n"
+        "👋 *Thank you for using our service!*",
+        parse_mode='Markdown'
+    )
+    return ConversationHandler.END
+
+# Help Command
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    help_text = (
+        "🤖 *VCF Master Bot - Help Guide* 🤖\n\n"
+        
+        "🎯 *Main Features:*\n"
+        "• Convert text/csv to VCF files\n"
+        "• Extract numbers from VCF to text\n"
+        "• Manual number input\n"
+        "• Template management\n\n"
+        
+        "📁 *File Commands:*\n"
+        "• `/convert` - Smart file converter\n"
+        "• `/txtvcf` - Text to VCF only\n"
+        "• `/vcftxt` - VCF to Text extractor\n"
+        "• `/manual` - Type numbers manually\n\n"
+        
+        "⚡ *Utility Commands:*\n"
+        "• `/process` - Process collected files\n"
+        "• `/templates` - Manage your templates\n"
+        "• `/my_stats` - View your statistics\n"
+        "• `/stop` - End current session\n\n"
+        
+        "💡 *Tips:*\n"
+        "• Max file size: 5MB\n"
+        "• Max contacts: 10,000\n"
+        "• Supports: .txt, .csv, .vcf\n"
+        "• Automatic duplicate removal\n\n"
+        
+        "🚀 *Get started with /convert or /txtvcf or /vcftxt*"
+    )
+    await update.message.reply_text(help_text, parse_mode='Markdown')
+
+# Admin command to manage channels
+async def manage_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ *Admin only command*", parse_mode='Markdown')
+        return
+
+    channel_list = "\n".join([f"• {channel['name']} ({channel['username']})" for channel in REQUIRED_CHANNELS])
+    
+    await update.message.reply_text(
+        f"📢 *Channel Management* 📢\n\n"
+        f"*Current Required Channels:*\n{channel_list}\n\n"
+        f"*Total Channels:* {len(REQUIRED_CHANNELS)}\n\n"
+        "*To modify channels, edit the REQUIRED_CHANNELS list in the code.*",
+        parse_mode='Markdown'
+    )
+
+# SIMPLIFIED MAIN APPLICATION - FIXED
+def main():
+    global data, verified_users, user_files, user_stats, templates
+    data = load_data()
+    verified_users = data["verified_users"]
+    user_files = data["user_files"]
+    user_stats = data.get("user_stats", {})
+    templates = data.get("templates", {})
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    # Add command handlers directly (outside conversation)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("user_stats", user_stats))
+    app.add_handler(CommandHandler("broadcast", admin_broadcast))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("channels", manage_channels))
+    app.add_handler(CommandHandler("my_stats", my_stats))
+    
+    # Add callback query handler for verification
+    app.add_handler(CallbackQueryHandler(verify_join, pattern="^verify_join$"))
+
+    # Add message handlers for different states
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, 
+                                 lambda update, context: update.message.reply_text("🤖 Use /start to begin or /help for assistance")))
+
+    print("🤖 VCF Master Bot is starting...")
+    print("🚀 SIMPLIFIED VERSION - Direct command handlers")
+    print(f"📢 Required channels: {len(REQUIRED_CHANNELS)}")
+    print("✅ Bot should now respond to all users")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
